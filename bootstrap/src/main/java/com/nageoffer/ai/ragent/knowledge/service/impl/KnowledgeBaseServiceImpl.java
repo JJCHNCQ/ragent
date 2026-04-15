@@ -63,52 +63,95 @@ public class KnowledgeBaseServiceImpl implements KnowledgeBaseService {
     private final VectorStoreAdmin vectorStoreAdmin;
     private final S3Client s3Client;
 
+    /**
+     * 创建知识库（全链路入口）
+     * 
+     * 【事务注解】@Transactional
+     * - 保证 MySQL 元数据写入的原子性
+     * - 注意：S3 和 Milvus 操作不在 Spring 事务范围内，可能出现部分失败
+     * 
+     * 【执行流程】
+     * 1. MySQL: 校验知识库名称唯一性
+     * 2. MySQL: 插入知识库元数据记录
+     * 3. RestFS(S3): 创建文件存储桶（用于存储原始文档）
+     * 4. Milvus: 创建向量 Collection（用于存储向量索引）
+     * 
+     * 【涉及的中间件/开源工具】
+     * - MySQL: 存储知识库元数据（名称、Embedding 模型、Collection 名称等）
+     * - RestFS: 基于 S3 协议的对象存储，用于存储原始文档文件
+     * - Milvus: 向量数据库，用于存储文档分块的向量索引
+     * 
+     * @param requestParam 创建请求参数
+     * @return 知识库 ID
+     */
     @Transactional
     @Override
     public String create(KnowledgeBaseCreateRequest requestParam) {
-        // 名称重复校验
+        // ========== 步骤 1: MySQL - 知识库名称唯一性校验 ==========
+        // 去除名称中的空格，避免重复（如："人力资源 知识库" → "人力资源知识库"）
         String name = requestParam.getName().replaceAll("\\s+", "");
+        
+        // 查询 MySQL，检查是否存在同名且未删除的知识库
+        // 使用 MyBatis-Plus 的 LambdaQueryWrapper 进行类型安全的查询
         Long count = knowledgeBaseMapper.selectCount(
                 new LambdaQueryWrapper<KnowledgeBaseDO>()
-                        .eq(KnowledgeBaseDO::getName, name)
-                        .eq(KnowledgeBaseDO::getDeleted, 0)
+                        .eq(KnowledgeBaseDO::getName, name)           // 名称匹配
+                        .eq(KnowledgeBaseDO::getDeleted, 0)           // 未删除状态
         );
         if (count > 0) {
+            // 如果已存在，抛出业务异常
             throw new ServiceException("知识库名称已存在：" + requestParam.getName());
         }
 
+        // ========== 步骤 2: MySQL - 插入知识库元数据 ==========
+        // 构建知识库实体对象（使用 Builder 模式）
         KnowledgeBaseDO kbDO = KnowledgeBaseDO.builder()
-                .name(requestParam.getName())
-                .embeddingModel(requestParam.getEmbeddingModel())
-                .collectionName(requestParam.getCollectionName())
-                .createdBy(UserContext.getUsername())
-                .updatedBy(UserContext.getUsername())
-                .deleted(0)
+                .name(requestParam.getName())                                    // 知识库名称
+                .embeddingModel(requestParam.getEmbeddingModel())                // 嵌入模型标识（如：qwen3-embedding:8b-fp16）
+                .collectionName(requestParam.getCollectionName())                // Milvus Collection 名称（后续用于向量存储）
+                .createdBy(UserContext.getUsername())                            // 从上下文获取当前用户
+                .updatedBy(UserContext.getUsername())                            // 更新用户
+                .deleted(0)                                                      // 0-正常，1-删除（逻辑删除标记）
                 .build();
 
+        // 插入 MySQL 数据库（使用 MyBatis-Plus 的 BaseMapper）
         knowledgeBaseMapper.insert(kbDO);
 
+        // ========== 步骤 3: RestFS(S3) - 创建对象存储桶 ==========
+        // 使用 Collection 名称作为存储桶名称（保持一致性，便于管理）
         String bucketName = requestParam.getCollectionName();
         try {
+            // 调用 AWS S3 SDK 创建存储桶
+            // RestFS 兼容 S3 协议，因此使用 S3Client 进行调用
+            // 作用：存储后续上传的原始文档文件（PDF、Word、Markdown 等）
             s3Client.createBucket(builder -> builder.bucket(bucketName));
-            log.info("成功创建RestFS存储桶，Bucket名称: {}", bucketName);
+            log.info("成功创建 RestFS 存储桶，Bucket 名称：{}", bucketName);
         } catch (BucketAlreadyOwnedByYouException | BucketAlreadyExistsException e) {
+            // 异常处理：存储桶名称冲突
             if (e instanceof BucketAlreadyOwnedByYouException) {
-                log.error("RestFS存储桶已存在，Bucket名称: {}", bucketName, e);
+                // 当前用户已拥有该名称的存储桶（幂等场景）
+                log.error("RestFS 存储桶已存在，Bucket 名称：{}", bucketName, e);
             } else {
-                log.error("RestFS存储桶已存在但由其他账户拥有，Bucket名称: {}", bucketName, e);
+                // 其他用户已拥有该名称的存储桶（命名冲突）
+                log.error("RestFS 存储桶已存在但由其他账户拥有，Bucket 名称：{}", bucketName, e);
             }
             throw new ServiceException("存储桶名称已被占用：" + bucketName);
         }
 
+        // ========== 步骤 4: Milvus - 创建向量 Collection ==========
+        // 构建向量空间规格说明（跨引擎的抽象封装）
         VectorSpaceSpec spaceSpec = VectorSpaceSpec.builder()
                 .spaceId(VectorSpaceId.builder()
-                        .logicalName(requestParam.getCollectionName())
+                        .logicalName(requestParam.getCollectionName())  // 逻辑名称（Milvus Collection 名）
                         .build())
-                .remark(requestParam.getName())
+                .remark(requestParam.getName())  // 备注信息（知识库名称）
                 .build();
+        
+        // 调用 VectorStoreAdmin 确保向量空间存在（不存在则创建）
+        // 内部会调用 Milvus SDK 创建 Collection，定义 Schema 和索引
         vectorStoreAdmin.ensureVectorSpace(spaceSpec);
 
+        // 返回知识库 ID（用于后续操作，如上传文档到该知识库）
         return String.valueOf(kbDO.getId());
     }
 

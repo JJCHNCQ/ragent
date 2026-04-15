@@ -39,7 +39,38 @@ public class RAGChatController {
     private final RAGChatService ragChatService;
 
     /**
-     * 发起 SSE 流式对话
+     * 发起 SSE 流式对话接口（完整调用链路）
+     *
+     * 【Controller 层】
+     * - GET /rag/v3/chat
+     * - RAGChatController.chat()
+     *
+     * 【Service 层】
+     * - RAGChatServiceImpl.streamChat()
+     *
+     * 【执行流程】（按顺序）
+     * 1. 【Session】创建 SSE 连接
+     * 2. 【MySQL】加载对话历史
+     * 3. 【LLM】改写问题 + 拆分子问题
+     * 4. 【意图识别】解析用户意图
+     * 5. 【引导服务】检测是否需要歧义引导
+     * 6. 【Milvus/MCP】执行检索获取上下文
+     * 7. 【Prompt】组装完整 Prompt
+     * 8. 【LLM】流式调用大模型生成回复
+     *
+     * 【涉及的中间件】
+     * - SSE: 服务端推送（流式响应）
+     * - MySQL: 存储对话历史
+     * - Redis: 限流控制
+     * - LLM: 大模型（GPT/Claude 等）
+     * - Milvus: 向量检索
+     * - MCP: 外部工具调用
+     *
+     * 【参数说明】
+     * @param question 用户问题
+     * @param conversationId 会话 ID（为空则创建新会话）
+     * @param deepThinking 是否启用深度思考
+     * @param emitter SSE Emitter 用于流式输出
      */
     @IdempotentSubmit(
             key = "T(com.nageoffer.ai.ragent.framework.context.UserContext).getUserId()",

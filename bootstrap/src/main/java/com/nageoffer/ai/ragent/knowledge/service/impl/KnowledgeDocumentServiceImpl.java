@@ -128,26 +128,63 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
     @Value("${rag.knowledge.schedule.min-interval-seconds:60}")
     private long scheduleMinIntervalSeconds;
 
+    /**
+     * 上传文档接口（完整调用链路）
+     * 
+     * 【Controller 层】
+     * - POST /knowledge-base/{kb-id}/docs/upload
+     * - KnowledgeDocumentController.upload()
+     * 
+     * 【Service 层】
+     * - KnowledgeDocumentServiceImpl.upload()
+     * 
+     * 【执行流程】（按顺序）
+     * 1. 【MySQL】校验知识库存在性（kbMapper.selectById）
+     * 2. 【RestFS】上传原始文件到 S3 存储桶
+     * 3. 【MySQL】创建文档记录（docMapper.insert）
+     * 4. 【MySQL】创建/更新调度记录（仅 URL 类型且启用定时）
+     * 
+     * 【涉及的中间件】
+     * - MySQL: 存储文档元数据和调度信息
+     * - RestFS(S3): 存储原始文档文件
+     * 
+     * 【重要说明】
+     * - 此接口【不会】自动触发分块任务！
+     * - 文档状态设置为 PENDING，用户需要手动调用 startChunk 接口才会真正开始分块
+     * - 只有 URL 类型 + 启用定时任务时，才会创建调度记录
+     * - 真正的异步分块任务在 startChunk() → runChunkTask() 中执行
+     * 
+     * @param kbId 知识库 ID
+     * @param request 上传请求参数
+     * @param file 上传的原始文件
+     * @return 文档信息
+     */
     @Override
     @Transactional(rollbackFor = Exception.class)
     public KnowledgeDocumentVO upload(String kbId, KnowledgeDocumentUploadRequest request, MultipartFile file) {
+        // ========== 步骤 1: MySQL - 校验知识库存在性 ==========
         KnowledgeBaseDO kbDO = kbMapper.selectById(kbId);
         Assert.notNull(kbDO, () -> new ClientException("知识库不存在"));
 
+        // ========== 参数解析 ==========
+        // 判断来源类型：FILE（文件上传）或 URL（网络地址）
         SourceType sourceType = normalizeSourceType(request == null ? null : request.getSourceType(), file);
         String sourceLocation = request == null ? null : request.getSourceLocation();
         if (StringUtils.hasText(sourceLocation)) {
             sourceLocation = sourceLocation.trim();
         }
+        
+        // 定时任务开关和 Cron 表达式（仅 URL 类型支持定时）
         boolean scheduleEnabled = request != null && Boolean.TRUE.equals(request.getScheduleEnabled());
         if (SourceType.FILE == sourceType) {
-            scheduleEnabled = false;
+            scheduleEnabled = false;  // 文件上传不支持定时任务
         }
         String scheduleCron = request == null ? null : request.getScheduleCron();
         if (StringUtils.hasText(scheduleCron)) {
             scheduleCron = scheduleCron.trim();
         }
 
+        // ========== 参数校验 ==========
         if (SourceType.URL == sourceType && !StringUtils.hasText(sourceLocation)) {
             throw new ClientException("来源地址不能为空");
         }
@@ -164,8 +201,13 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
             }
         }
 
+        // ========== 步骤 2: RestFS - 上传原始文件 ==========
+        // 将文件存储到 RestFS S3 存储桶，返回文件访问 URL
         StoredFileDTO stored = resolveStoredFile(kbDO.getCollectionName(), sourceType, sourceLocation, file);
 
+        // ========== 处理模式解析 ==========
+        // CHUNK 模式：使用内置分块策略
+        // PIPELINE 模式：使用自定义流水线处理
         ProcessMode processMode = normalizeProcessMode(request == null ? null : request.getProcessMode());
         ChunkingMode chunkingMode = null;
         String chunkConfig = null;
@@ -189,40 +231,94 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
             }
         }
 
+        // ========== 步骤 3: MySQL - 插入文档记录 ==========
+        // 构建文档实体对象
         KnowledgeDocumentDO documentDO = KnowledgeDocumentDO.builder()
                 .kbId(Long.parseLong(kbId))
-                .docName(stored.getOriginalFilename())
-                .enabled(1)
-                .chunkCount(0)
-                .fileUrl(stored.getUrl())
-                .fileType(stored.getDetectedType())
-                .fileSize(stored.getSize())
-                .status(DocumentStatus.PENDING.getCode())
-                .sourceType(sourceType.getValue())
-                .sourceLocation(SourceType.URL == sourceType ? sourceLocation : null)
-                .scheduleEnabled(scheduleEnabled ? 1 : 0)
-                .scheduleCron(scheduleEnabled ? scheduleCron : null)
-                .processMode(processMode.getValue())
-                .chunkStrategy(chunkingMode != null ? chunkingMode.getValue() : null)
-                .chunkConfig(chunkConfig)
-                .pipelineId(pipelineId)
+                .docName(stored.getOriginalFilename())              // 文档原始文件名
+                .enabled(1)                                         // 启用状态
+                .chunkCount(0)                                     // 初始分块数为 0
+                .fileUrl(stored.getUrl())                          // RestFS 文件访问路径
+                .fileType(stored.getDetectedType())                 // 文件类型（PDF/DOCX/TXT 等）
+                .fileSize(stored.getSize())                        // 文件大小
+                .status(DocumentStatus.PENDING.getCode())           // 状态：待处理
+                .sourceType(sourceType.getValue())                  // 来源类型：FILE 或 URL
+                .sourceLocation(SourceType.URL == sourceType ? sourceLocation : null)  // URL 来源地址
+                .scheduleEnabled(scheduleEnabled ? 1 : 0)           // 定时任务开关
+                .scheduleCron(scheduleEnabled ? scheduleCron : null) // 定时 Cron 表达式
+                .processMode(processMode.getValue())                // 处理模式：CHUNK 或 PIPELINE
+                .chunkStrategy(chunkingMode != null ? chunkingMode.getValue() : null)  // 分块策略
+                .chunkConfig(chunkConfig)                           // 分块配置 JSON
+                .pipelineId(pipelineId)                             // Pipeline ID
                 .createdBy(UserContext.getUsername())
                 .updatedBy(UserContext.getUsername())
                 .build();
+
+        // 插入 MySQL 数据库
         docMapper.insert(documentDO);
+
+        // ========== 步骤 4: MySQL - 创建/更新调度记录 ==========
+        // 仅当 URL 类型且启用定时任务时才创建调度记录
+        // FILE 类型需要手动调用 startChunk 接口才会开始分块
+        scheduleService.upsertSchedule(documentDO);
 
         return BeanUtil.toBean(documentDO, KnowledgeDocumentVO.class);
     }
 
+    /**
+     * 开始分块接口（完整调用链路）
+     * 
+     * 【Controller 层】
+     * - POST /knowledge-base/docs/{doc-id}/chunk
+     * - KnowledgeDocumentController.startChunk()
+     * 
+     * 【Service 层】
+     * - KnowledgeDocumentServiceImpl.startChunk()
+     * - runChunkTask()（异步执行）
+     * 
+     * 【执行流程】（按顺序）
+     * 1. 【Redis】获取分布式锁（避免并发分块）
+     * 2. 【MySQL】校验文档存在性和状态
+     * 3. 【MySQL+Milvus】删除历史分块记录和向量
+     * 4. 【线程池】异步提交分块任务
+     * 
+     * 【异步任务 runChunkTask() 执行流程】：
+     * 1. 【RestFS】读取原始文档文件
+     * 2. 【文本抽取】解析 PDF/Word/Markdown 等格式
+     * 3. 【文本分块】按策略切分为多个 Chunk
+     * 4. 【Embedding】调用向量化模型生成向量
+     * 5. 【MySQL】批量保存 Chunk 记录
+     * 6. 【Milvus】批量写入向量索引
+     * 
+     * 【涉及的中间件】
+     * - Redis(Redisson): 分布式锁
+     * - MySQL: 存储分块元数据
+     * - RestFS: 读取原始文档
+     * - Embedding Service: 向量化模型调用
+     * - Milvus: 向量索引存储
+     * - 线程池: 异步任务执行
+     * 
+     * 【注意事项】
+     * - 使用分布式锁保证同一文档不会并发分块
+     * - 如果文档已有分块，会先删除历史数据再重新分块
+     * - 分块任务异步执行，接口立即返回
+     * - 支持两种模式：CHUNK（内置策略）和 PIPELINE（自定义流水线）
+     * 
+     * @param docId 文档 ID
+     */
     @Override
     public void startChunk(String docId) {
-        // 使用分布式锁避免同一文档的并发分块
+        // ========== 步骤 1: Redis - 获取分布式锁 ==========
+        // 使用 Redisson 实现分布式锁，避免同一文档的并发分块操作
+        // 锁Key格式: knowledge:chunk:lock:{docId}
+        // 锁等待时间: 5秒
+        // 锁自动过期时间: 30秒
         String lockKey = String.format("knowledge:chunk:lock:%s", docId);
         RLock lock = redissonClient.getLock(lockKey);
 
-        // 尝试获取锁，最多等待5秒，锁自动过期时间30秒
         boolean locked = false;
         try {
+            // 尝试获取锁，最多等待5秒，锁自动过期时间30秒
             locked = lock.tryLock(5, 30, TimeUnit.SECONDS);
             if (!locked) {
                 throw new ClientException("文档分块操作正在进行中，请稍后再试");
@@ -231,23 +327,29 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
             // 在锁保护下，使用 TransactionTemplate 手动管理事务
             TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
             txTemplate.executeWithoutResult(status -> {
+                // ========== 步骤 2: MySQL - 校验文档 ==========
                 KnowledgeDocumentDO documentDO = docMapper.selectById(docId);
                 Assert.notNull(documentDO, () -> new ClientException("文档不存在"));
                 Assert.isTrue(!DocumentStatus.RUNNING.getCode().equals(documentDO.getStatus()), () -> new ClientException("文档分块进行中"));
 
+                // ========== 步骤 3: MySQL+Milvus - 删除历史数据 ==========
                 // 允许重复分块：如果已经分块过，先删除历史分块记录
                 boolean alreadyChunked = knowledgeChunkService.existsByDocId(docId);
                 if (alreadyChunked) {
                     log.info("文档已存在分块记录，将删除历史分块并重新分块: docId={}", docId);
                     // 删除数据库中的历史分块记录
                     knowledgeChunkService.deleteByDocId(docId);
-                    // 删除向量库中的历史向量（在事务提交后异步执行分块任务时也会删除，这里提前删除确保一致性）
+                    // 删除向量库中的历史向量
                     String kbId = String.valueOf(documentDO.getKbId());
                     vectorStoreService.deleteDocumentVectors(kbId, docId);
                 }
 
+                // ========== 步骤 4: 更新文档状态为 RUNNING ==========
                 scheduleService.upsertSchedule(documentDO);
                 patchStatus(documentDO);
+                
+                // ========== 步骤 5: 线程池 - 异步提交分块任务 ==========
+                // runChunkTask() 在异步线程中执行真正的分块逻辑
                 try {
                     knowledgeChunkExecutor.execute(() -> runChunkTask(documentDO));
                 } catch (RejectedExecutionException e) {
@@ -265,6 +367,25 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
         }
     }
 
+    /**
+     * 异步执行分块任务
+     * 
+     * 【执行流程】
+     * 1. 创建分块日志记录（MySQL）
+     * 2. 根据处理模式选择：
+     *    - CHUNK 模式：runChunkProcess() → 内置分块策略
+     *    - PIPELINE 模式：runPipelineProcess() → 自定义流水线
+     * 3. 保存分块到 MySQL
+     * 4. 向量化并写入 Milvus（仅 CHUNK 模式）
+     * 5. 更新分块日志状态
+     * 
+     * 【分块结果】
+     * - 每个分块包含：chunkId、content、index
+     * - 向量维度：4096（Qwen3-Embedding-8B）
+     * - 相似度度量：COSINE（余弦相似度）
+     * 
+     * @param documentDO 文档实体
+     */
     private void runChunkTask(KnowledgeDocumentDO documentDO) {
         String docId = String.valueOf(documentDO.getId());
         ProcessMode processMode = normalizeProcessMode(documentDO.getProcessMode());
@@ -289,12 +410,14 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
 
         try {
             if (ProcessMode.PIPELINE == processMode) {
-                // 使用Pipeline模式处理
+                // ========== PIPELINE 模式 ==========
+                // 使用自定义流水线处理（由 IngestionPipelineService 管理）
                 long start = System.currentTimeMillis();
                 chunkResults = runPipelineProcess(documentDO);
                 chunkDuration = System.currentTimeMillis() - start;
             } else {
-                // 使用分块策略模式处理（默认）
+                // ========== CHUNK 模式（默认）==========
+                // 使用内置分块策略处理
                 ChunkProcessResult result = runChunkProcess(documentDO);
                 extractDuration = result.getExtractDuration();
                 chunkDuration = result.getChunkDuration();
@@ -308,10 +431,11 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
                 return;
             }
 
-            // 保存分块到数据库并更新向量库
+            // ========== 保存分块到 MySQL ==========
             TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
             List<VectorChunk> finalChunkResults = chunkResults;
             txTemplate.executeWithoutResult(status -> {
+                // 将 VectorChunk 转换为 KnowledgeChunkCreateRequest
                 List<KnowledgeChunkCreateRequest> chunks = finalChunkResults.stream()
                         .map(result -> {
                             KnowledgeChunkCreateRequest req = new KnowledgeChunkCreateRequest();
@@ -321,8 +445,10 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
                             return req;
                         })
                         .toList();
+                // 批量创建 Chunk
                 knowledgeChunkService.batchCreate(docId, chunks);
 
+                // 更新文档状态和分块数
                 KnowledgeDocumentDO update = new KnowledgeDocumentDO();
                 update.setId(documentDO.getId());
                 update.setChunkCount(chunks.size());
@@ -331,18 +457,23 @@ public class KnowledgeDocumentServiceImpl implements KnowledgeDocumentService {
                 docMapper.updateById(update);
             });
 
-            // 向量化：仅分块模式由知识库服务写入，Pipeline 模式依赖管道自身的 indexer
+            // ========== 向量化并写入 Milvus（仅 CHUNK 模式）==========
+            // PIPELINE 模式的向量化由管道自身的 indexer 节点处理
             if (ProcessMode.PIPELINE != processMode) {
                 String kbId = String.valueOf(documentDO.getKbId());
                 long embeddingStart = System.currentTimeMillis();
+                
+                // 先删除旧向量（确保干净）
                 vectorStoreService.deleteDocumentVectors(kbId, docId);
+                // 写入新向量
                 vectorStoreService.indexDocumentChunks(kbId, docId, chunkResults);
+                
                 embeddingDuration = System.currentTimeMillis() - embeddingStart;
             }
 
             long totalDuration = System.currentTimeMillis() - totalStartTime;
 
-            // 更新日志为成功
+            // ========== 更新日志为成功 ==========
             updateChunkLog(chunkLog.getId(), "success", chunkResults.size(), extractDuration,
                     chunkDuration, embeddingDuration, totalDuration, null);
 

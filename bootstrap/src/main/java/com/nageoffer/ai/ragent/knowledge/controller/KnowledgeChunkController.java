@@ -47,7 +47,31 @@ public class KnowledgeChunkController {
     private final KnowledgeChunkService knowledgeChunkService;
 
     /**
-     * 分页查询 Chunk 列表
+     * 查询 Chunk 列表接口
+     * 
+     * 【HTTP 协议】GET
+     * 【完整路径】/api/ragent/knowledge-base/docs/{doc-id}/chunks
+     * 【请求类型】application/json
+     * 
+     * 【核心功能】
+     * 分页查询指定文档下的所有 Chunk（分块）信息
+     * 
+     * 【Chunk 概念】
+     * Chunk 是文档的最小分块单元，每个 Chunk 包含：
+     * - id: Chunk 唯一标识
+     * - content: 分块后的文本内容
+     * - index: 分块序号
+     * - enabled: 是否启用（启用后才会在向量库中建立索引）
+     * 
+     * 【与 startChunk 的区别】
+     * - startChunk: 触发分块任务（创建新的 Chunk）
+     * - pageQuery: 查询已存在的 Chunk（不对向量库做任何操作）
+     * 
+     * 【请求参数】
+     * - requestParam.current: 页码（默认 1）
+     * - requestParam.size: 每页数量（默认 10）
+     * 
+     * 【返回结果】分页后的 Chunk 列表
      */
     @GetMapping("/knowledge-base/docs/{doc-id}/chunks")
     public Result<IPage<KnowledgeChunkVO>> pageQuery(@PathVariable("doc-id") String docId,
@@ -56,7 +80,35 @@ public class KnowledgeChunkController {
     }
 
     /**
-     * 新增 Chunk
+     * 新增 Chunk 接口
+     * 
+     * 【HTTP 协议】POST
+     * 【完整路径】/api/ragent/knowledge-base/docs/{doc-id}/chunks
+     * 【请求类型】application/json
+     * 
+     * 【核心功能】
+     * 手动为文档添加单个 Chunk，并自动建立向量索引
+     * 
+     * 【使用场景】
+     * - 文档自动分块后，发现某个重要段落被错误切割
+     * - 需要手动补充额外的分块内容
+     * - 手动干预分块结果
+     * 
+     * 【执行流程】
+     * 1. 校验文档存在性
+     * 2. 创建 Chunk 记录（MySQL）
+     * 3. 生成向量（调用 Embedding 模型）
+     * 4. 写入 Milvus 向量库
+     * 
+     * 【与 startChunk 的区别】
+     * - startChunk: 对整个文档重新分块（删除旧分块，创建新分块）
+     * - create: 在现有分块基础上新增单个分块
+     * 
+     * 【请求参数】
+     * - request.content: 分块文本内容
+     * - request.index: 分块序号（可选，默认追加到最后）
+     * 
+     * 【返回结果】创建的 Chunk 信息（包含 ID、内容、索引等）
      */
     @PostMapping("/knowledge-base/docs/{doc-id}/chunks")
     public Result<KnowledgeChunkVO> create(@PathVariable("doc-id") String docId,

@@ -81,34 +81,106 @@ public class KnowledgeChunkServiceImpl implements KnowledgeChunkService {
         return chunkDOList != null && !chunkDOList.isEmpty();
     }
 
+    /**
+     * 查询 Chunk 列表接口（完整调用链路）
+     * 
+     * 【Controller 层】
+     * - GET /knowledge-base/docs/{doc-id}/chunks
+     * - KnowledgeChunkController.pageQuery()
+     * 
+     * 【Service 层】
+     * - KnowledgeChunkServiceImpl.pageQuery()
+     * 
+     * 【执行流程】
+     * 1. 【MySQL】校验文档存在性
+     * 2. 【MySQL】分页查询 Chunk 列表
+     * 3. 【MySQL】补充 token 计数（如果缺失）
+     * 
+     * 【涉及的中间件】
+     * - MySQL: 存储 Chunk 元数据
+     * 
+     * 【注意】
+     * - 此接口仅查询 MySQL，不涉及 Milvus 向量库
+     * - Chunk 的 enabled 字段表示是否启用（启用后才参与向量检索）
+     * - 返回结果按 chunkIndex 升序排列
+     * 
+     * @param docId 文档 ID
+     * @param requestParam 分页请求参数
+     * @return 分页后的 Chunk 列表
+     */
     @Override
     public IPage<KnowledgeChunkVO> pageQuery(String docId, KnowledgeChunkPageRequest requestParam) {
+        // ========== 步骤 1: MySQL - 校验文档存在性 ==========
         KnowledgeDocumentDO documentDO = documentMapper.selectById(docId);
         Assert.notNull(documentDO, () -> new ClientException("文档不存在"));
 
+        // ========== 步骤 2: MySQL - 分页查询 Chunk ==========
+        // 支持按 enabled 状态过滤
         LambdaQueryWrapper<KnowledgeChunkDO> queryWrapper = new LambdaQueryWrapper<KnowledgeChunkDO>()
                 .eq(KnowledgeChunkDO::getDocId, docId)
                 .eq(requestParam.getEnabled() != null, KnowledgeChunkDO::getEnabled, requestParam.getEnabled())
-                .orderByAsc(KnowledgeChunkDO::getChunkIndex);
+                .orderByAsc(KnowledgeChunkDO::getChunkIndex);  // 按分块序号升序排列
 
         Page<KnowledgeChunkDO> page = new Page<>(requestParam.getCurrent(), requestParam.getSize());
         IPage<KnowledgeChunkDO> result = chunkMapper.selectPage(page, queryWrapper);
+        
+        // ========== 步骤 3: 补充 Token 计数 ==========
+        // 如果 Token 计数缺失，自动计算并补充
         fillTokenCountsIfMissing(result.getRecords());
+        
         return result.convert(each -> BeanUtil.toBean(each, KnowledgeChunkVO.class));
     }
 
+    /**
+     * 新增 Chunk 接口（完整调用链路）
+     * 
+     * 【Controller 层】
+     * - POST /knowledge-base/docs/{doc-id}/chunks
+     * - KnowledgeChunkController.create()
+     * 
+     * 【Service 层】
+     * - KnowledgeChunkServiceImpl.create()
+     * 
+     * 【执行流程】
+     * 1. 【MySQL】校验文档存在性
+     * 2. 【MySQL】计算分块序号（自动追加到最后）
+     * 3. 【MySQL】插入 Chunk 记录
+     * 4. 【Embedding Service】生成向量
+     * 5. 【Milvus】写入向量索引
+     * 
+     * 【涉及的中间件】
+     * - MySQL: 存储 Chunk 元数据
+     * - Embedding Service: 向量化模型（生成 4096 维向量）
+     * - Milvus: 向量索引存储
+     * 
+     * 【与 startChunk 的区别】
+     * - startChunk: 对整个文档重新分块（删除旧分块，创建新分块）
+     * - create: 在现有分块基础上新增单个分块
+     * 
+     * 【注意事项】
+     * - 新增的 Chunk 默认 enabled=1（启用）
+     * - 自动计算 contentHash 用于去重
+     * - 自动计算 charCount 和 tokenCount
+     * 
+     * @param docId 文档 ID
+     * @param requestParam Chunk 创建请求参数
+     * @return 创建的 Chunk 信息
+     */
     @Override
     @Transactional(rollbackFor = Exception.class)
     public KnowledgeChunkVO create(String docId, KnowledgeChunkCreateRequest requestParam) {
+        // ========== 步骤 1: MySQL - 校验文档存在性 ==========
         KnowledgeDocumentDO documentDO = documentMapper.selectById(docId);
         Assert.notNull(documentDO, () -> new ClientException("文档不存在"));
 
+        // ========== 参数校验 ==========
         String content = requestParam.getContent();
         Assert.notBlank(content, () -> new ClientException("Chunk 内容不能为空"));
 
+        // ========== 步骤 2: MySQL - 计算分块序号 ==========
+        // 如果未指定 index，自动取当前最大值 + 1
         Integer chunkIndex = requestParam.getIndex();
         if (chunkIndex == null) {
-            // 自动取当前最大值 + 1
             int maxIndex = chunkMapper.selectOne(
                     new LambdaQueryWrapper<KnowledgeChunkDO>()
                             .eq(KnowledgeChunkDO::getDocId, docId)
@@ -123,11 +195,13 @@ public class KnowledgeChunkServiceImpl implements KnowledgeChunkService {
             chunkIndex = maxIndex + 1;
         }
 
-        String contentHash = calculateHash(content);
-        int charCount = content.length();
-        String embeddingModel = resolveEmbeddingModel(documentDO.getKbId());
-        Integer tokenCount = resolveTokenCount(content);
+        // ========== 计算元数据 ==========
+        String contentHash = calculateHash(content);  // 内容哈希（用于去重）
+        int charCount = content.length();             // 字符数
+        String embeddingModel = resolveEmbeddingModel(documentDO.getKbId());  // 获取 Embedding 模型
+        Integer tokenCount = resolveTokenCount(content);  // Token 数
 
+        // ========== 步骤 3: MySQL - 插入 Chunk 记录 ==========
         KnowledgeChunkDO chunkDO = KnowledgeChunkDO.builder()
                 .id(Long.parseLong(requestParam.getChunkId()))
                 .kbId(documentDO.getKbId())
@@ -137,14 +211,15 @@ public class KnowledgeChunkServiceImpl implements KnowledgeChunkService {
                 .contentHash(contentHash)
                 .charCount(charCount)
                 .tokenCount(tokenCount)
-                .enabled(1)
+                .enabled(1)  // 默认启用
                 .createdBy(UserContext.getUsername())
                 .build();
 
         chunkMapper.insert(chunkDO);
         log.info("新增 Chunk 成功, kbId={}, docId={}, chunkId={}, chunkIndex={}", documentDO.getKbId(), docId, chunkDO.getId(), chunkIndex);
 
-        // 同步写入 Milvus
+        // ========== 步骤 4: Milvus - 写入向量索引 ==========
+        // 同步写入 Milvus（包含生成向量和写入索引）
         syncChunkToMilvus(String.valueOf(documentDO.getKbId()), docId, chunkDO, embeddingModel);
 
         return BeanUtil.toBean(chunkDO, KnowledgeChunkVO.class);

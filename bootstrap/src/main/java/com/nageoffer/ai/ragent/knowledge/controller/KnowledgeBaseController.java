@@ -45,7 +45,25 @@ public class KnowledgeBaseController {
     private final KnowledgeBaseService knowledgeBaseService;
 
     /**
-     * 创建知识库
+     * 创建知识库接口入口
+     * 
+     * 【HTTP 协议】POST
+     * 【完整路径】/api/ragent/knowledge-base
+     * 【请求类型】application/json
+     * 
+     * 【请求参数示例】
+     * {
+     *   "name": "人力资源知识库",
+     *   "embeddingModel": "qwen3-embedding:8b-fp16",
+     *   "collectionName": "kb_hr_policy"
+     * }
+     * 
+     * 【参数说明】
+     * - name: 知识库名称（业务名称）
+     * - embeddingModel: 嵌入模型标识（用于后续文档向量化）
+     * - collectionName: Milvus Collection 名称（向量库表名）
+     * 
+     * 【返回结果】知识库 ID（字符串）
      */
     @PostMapping("/knowledge-base")
     public Result<String> createKnowledgeBase(@RequestBody KnowledgeBaseCreateRequest requestParam) {

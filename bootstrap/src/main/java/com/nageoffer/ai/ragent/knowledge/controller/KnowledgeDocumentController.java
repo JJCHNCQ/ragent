@@ -57,7 +57,35 @@ public class KnowledgeDocumentController {
     private final KnowledgeDocumentService documentService;
 
     /**
-     * 上传文档：入库记录 + 文件落盘，返回文档ID
+     * 上传文档接口
+     * 
+     * 【HTTP 协议】POST
+     * 【完整路径】/api/ragent/knowledge-base/{kb-id}/docs/upload
+     * 【请求类型】multipart/form-data（支持文件上传）
+     * 
+     * 【核心功能】
+     * 1. 文档元数据入库（MySQL）
+     * 2. 原始文件存储（RestFS S3）
+     * 3. 异步触发分块任务（不阻塞响应）
+     * 
+     * 【执行流程】
+     * 1. 校验知识库存在性
+     * 2. 创建/更新文档记录（MySQL）
+     * 3. 上传文件到 RestFS 存储桶
+     * 4. 异步提交分块任务（通过线程池）
+     * 
+     * 【注意】
+     * - 此接口立即返回，分块任务异步执行
+     * - 分块进度可通过 GET /knowledge-base/docs/{doc-id}/chunk 查询
+     * - 支持覆盖更新：同名文档会删除旧记录后创建新记录
+     * 
+     * 【请求参数】
+     * - file: MultipartFile（可选，支持 PDF、Word、Markdown 等）
+     * - requestParam.name: 文档显示名称
+     * - requestParam.chunkSize: 分块大小（默认 500 字符）
+     * - requestParam.overwrite: 是否覆盖同名文档（默认 false）
+     * 
+     * 【返回结果】文档信息（包含文档 ID、分块状态等）
      */
     @PostMapping(value = "/knowledge-base/{kb-id}/docs/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public Result<KnowledgeDocumentVO> upload(@PathVariable("kb-id") String kbId,
@@ -67,7 +95,33 @@ public class KnowledgeDocumentController {
     }
 
     /**
-     * 开始分块：抽取文本 -> 分块 -> 嵌入并写入向量库
+     * 开始分块接口
+     * 
+     * 【HTTP 协议】POST
+     * 【完整路径】/api/ragent/knowledge-base/docs/{doc-id}/chunk
+     * 【请求类型】application/json（无请求体）
+     * 
+     * 【核心功能】
+     * 手动触发文档分块任务，将文档内容切分为多个 Chunk 并建立向量索引
+     * 
+     * 【执行流程】
+     * 1. 从 RestFS 读取原始文档文件
+     * 2. 文本抽取（PDF 解析、Word 解析等）
+     * 3. 文本分块（按 chunkSize 切分）
+     * 4. 向量化（调用 Embedding 模型生成向量）
+     * 5. 写入 Milvus 向量库
+     * 
+     * 【适用场景】
+     * - 上传文档后未自动分块（如上传时指定了不自动分块）
+     * - 修改文档后需要重新分块
+     * - 分块任务失败后重试
+     * 
+     * 【注意】
+     * - 如果文档已有分块，此操作会先删除旧分块再创建新分块
+     * - 异步执行，分块进度可通过 GET /knowledge-base/docs/{doc-id}/chunk 查询
+     * - Chunk 状态：PENDING（待处理）→ PROCESSING（处理中）→ COMPLETED（完成）/ FAILED（失败）
+     * 
+     * 【返回结果】无（分块任务异步执行）
      */
     @PostMapping("/knowledge-base/docs/{doc-id}/chunk")
     public Result<Void> startChunk(@PathVariable(value = "doc-id") String docId) {
